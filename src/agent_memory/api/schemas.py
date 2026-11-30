@@ -1,0 +1,290 @@
+"""The HTTP contract: request and response bodies.
+
+API types are kept separate from internal domain types where they differ
+(requests, envelopes, pagination), so the internals can change without
+breaking clients. Stable domain records (Note, Page, Skill, Relation,
+CoreMemory) are returned as they are.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from ..domain import Claim, CoreMemory, Entity, Note, Page, Relation, Skill, Turn
+from ..ingestion import SessionInput
+
+__all__ = ["Claim", "CoreMemory", "Entity", "Note", "Page", "Relation", "Skill", "Turn", "SessionInput"]
+
+
+class Problem(BaseModel):
+    """RFC 7807 problem details, returned for every error."""
+
+    type: str = "about:blank"
+    title: str
+    status: int
+    detail: str | None = None
+    request_id: str | None = None
+
+
+class Health(BaseModel):
+    status: Literal["ok"] = "ok"
+    version: str
+
+
+class Ready(BaseModel):
+    status: Literal["ready", "not_ready"]
+    database: bool
+    llm: str
+    model: str
+    embedder: str
+    missing_credentials: list[str] = Field(default_factory=list,
+                                           description="API key variables the backend needs but the server lacks (names only)")
+
+
+# ---------------------------------------------------------------------- ingestion / sessions
+
+class IngestRequest(BaseModel):
+    sessions: list[SessionInput] = Field(min_length=1, description="sessions with their turns; re-sending is a no-op")
+
+
+class IngestResult(BaseModel):
+    sessions_added: int
+    sessions_seen: int
+    turns_added: int
+    turns_seen: int
+    new_session_ids: list[str]
+
+
+class SessionCreate(BaseModel):
+    session_id: str | None = Field(None, description="omit to get a generated id")
+    started_at: str | None = Field(None, description="ISO 8601; defaults to now")
+
+
+class SessionSummary(BaseModel):
+    id: str
+    user_id: str
+    started_at: str | None
+    turns: int
+    title: str | None = Field(None, description="the document's title, or the session's first user message, shortened")
+    last_at: str | None = Field(None, description="time of the latest turn")
+    kind: Literal["chat", "document"] = Field("chat", description="document: added with POST /memory")
+
+
+class CompactionState(BaseModel):
+    version: int
+    summary: str
+    summarised_turn_ids: list[str]
+
+
+class ContextState(BaseModel):
+    """How much of the context budget the session uses in the next prompt."""
+    tokens: int = Field(description="estimated tokens the session adds to the next prompt: summary + verbatim turns")
+    budget_tokens: int = Field(description="compaction happens automatically above this")
+    summary_tokens: int
+    verbatim_turns: int
+    summarised_turns: int
+
+
+class SessionDetail(SessionSummary):
+    transcript: list[Turn]
+    compaction: CompactionState | None = None
+    context: ContextState | None = None
+
+
+class CompactRequest(BaseModel):
+    keep_turns: int = Field(2, ge=0, le=50, description="recent turns to keep verbatim")
+
+
+class CompactResult(BaseModel):
+    compacted: bool
+    detail: str
+    compaction: CompactionState | None = None
+    context: ContextState
+
+
+class SessionList(BaseModel):
+    items: list[SessionSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class MessageCreate(BaseModel):
+    content: str = Field(min_length=1)
+    now: str | None = Field(None, description="current date to reason with (ISO 8601); defaults to the session start")
+
+
+class AnswerOut(BaseModel):
+    id: str | None
+    answer: str
+    abstained: bool
+    claims: list[Claim] = Field(description="facts about past interactions, each with its source turn ids")
+    removed: list[Claim] = Field(description="statements the provenance check removed, with reasons")
+    evidence_turn_ids: list[str]
+
+
+class MessageResult(BaseModel):
+    user_turn_id: str
+    reply_turn_id: str
+    answer: AnswerOut
+    compaction: dict = Field(default_factory=dict, description="whether this message triggered compaction, and its state")
+
+
+class EndSession(BaseModel):
+    dream: Literal["auto", "none", "light", "deep"] = "auto"
+    background: bool = Field(False, description="run dreaming as a job and return 202 with its id")
+
+
+# ---------------------------------------------------------------------- answers
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1)
+    now: str | None = None
+
+
+class TracedClaim(BaseModel):
+    text: str
+    turn_ids: list[str]
+    sources: list[Turn]
+    notes: list[Note]
+
+
+class Trace(BaseModel):
+    id: str
+    user_id: str
+    question: str
+    answer: str
+    asked_at: str | None
+    claims: list[TracedClaim]
+    removed: list[Claim]
+    grounding: dict
+    compaction: dict | None = None
+    tool_calls: list[dict]
+    skills_loaded: list[str]
+    pipeline: list[dict] = Field(default_factory=list, description="the answer's pipeline trace: one event per step")
+    record: dict = Field(description="the full stored answer record")
+
+
+class AnswerSummary(BaseModel):
+    id: str
+    question: str
+    answer: str
+    abstained: bool
+    asked_at: str | None
+    claims: int
+    removed: int
+    has_pipeline: bool
+    turn_id: str | None = Field(None, description="the user turn this answered, in a live session")
+
+
+class AnswerList(BaseModel):
+    items: list[AnswerSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class UserSummary(BaseModel):
+    user_id: str
+    sessions: int
+    turns: int
+    notes: int
+
+
+# ---------------------------------------------------------------------- memory inspection
+
+class NoteList(BaseModel):
+    items: list[Note]
+    total: int
+    limit: int
+    offset: int
+
+
+class NoteDetail(BaseModel):
+    note: Note
+    sources: list[Turn]
+    history: list[dict]
+
+
+class GraphView(BaseModel):
+    entities: list[Entity]
+    relations: list[Relation]
+
+
+class Stats(BaseModel):
+    sessions: int
+    turns: int
+    notes: int
+    pages: int
+    answers: int
+
+
+class SkillDecision(BaseModel):
+    reason: str | None = None
+
+
+# ---------------------------------------------------------------------- dreaming / jobs
+
+class DreamRequest(BaseModel):
+    mode: Literal["auto", "light", "deep"] = Field("deep", description="auto lets the scheduler decide; deep runs light then deep")
+    background: bool = False
+    session_ids: list[str] | None = Field(None, description="light mode only: process just these sessions")
+
+
+class AddMemory(BaseModel):
+    text: str = Field(min_length=1, max_length=100_000, description="notes, a document, anything to remember; paragraphs become turns")
+    title: str | None = Field(None, max_length=200)
+
+
+class AddMemoryResult(BaseModel):
+    session_id: str
+    turns_added: int
+    title: str
+
+
+class DreamResult(BaseModel):
+    user_id: str
+    mode: str
+    decision: dict | None = None
+    runs: list[dict]
+
+
+class DreamRuns(BaseModel):
+    runs: list[dict] = Field(description="dreaming runs, newest first, with their stats")
+    policy: str
+    threshold: float = Field(description="memory debt at which the next deep pass runs (learned per user when adaptive)")
+    state: dict | None = None
+    signals: dict = Field(description="the scheduler's inputs right now")
+    next_decision: dict = Field(description="what the scheduler would run if the session ended now")
+    estimate: dict | None = Field(None, description="rough input tokens for running both passes now, and the per-pass "
+                                  "token budget (AGENT_MEMORY_DREAM_TOKEN_BUDGET); outputs and reasoning are extra")
+
+
+class Job(BaseModel):
+    id: str
+    kind: str
+    user_id: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    created_at: str
+    finished_at: str | None = None
+    result: dict | None = None
+    error: str | None = None
+    progress: list[str] = Field(default_factory=list, description="latest progress lines (evaluation runs)")
+
+
+class ForgetResult(BaseModel):
+    sessions: int
+    turns: int
+    notes: int
+    relations: int
+    entities: int
+    pages: int
+    core_versions: int
+    skills: int
+    answers: int
+    answer_traces_redacted: int = 0
+    vectors: int
+    sessions_requeued: int
+    dry_run: bool
